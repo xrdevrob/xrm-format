@@ -30,8 +30,12 @@ xrm_anchor_t parse_anchor(const std::string& s) {
 xrm_event_type_t parse_event_type(const std::string& s) {
     if (s == "room_shader")            return XRM_EVENT_ROOM_SHADER;
     if (s == "entity_spawn")           return XRM_EVENT_ENTITY_SPAWN;
+    if (s == "breakout_entity")        return XRM_EVENT_ENTITY_SPAWN;
     if (s == "environment_transition") return XRM_EVENT_ENVIRONMENT_TRANSITION;
     if (s == "haptic")                 return XRM_EVENT_HAPTIC;
+    if (s == "atmospheric_field")      return XRM_EVENT_ATMOSPHERIC_FIELD;
+    if (s == "surface_projection")     return XRM_EVENT_SURFACE_PROJECTION;
+    if (s == "portal_world")           return XRM_EVENT_PORTAL_WORLD;
     return XRM_EVENT_UNKNOWN;
 }
 
@@ -52,11 +56,26 @@ bool parse_chunk_json(const uint8_t* ptr, size_t size, ChunkData& out_chunk) {
             if (auto* params = ev_val.get("params")) {
                 if (auto* v = params->get("effect"))              ev.effect_name = v->as_string();
                 if (auto* v = params->get("preset"))              ev.effect_name = v->as_string();
+                if (auto* v = params->get("sprite_kind"))         ev.effect_name = v->as_string();
+                if (auto* v = params->get("spz_uri"))             ev.spz_uri = v->as_string();
                 if (auto* v = params->get("intensity"))           ev.intensity = static_cast<float>(v->as_number(1.0));
+                if (auto* v = params->get("density"))             ev.density = static_cast<float>(v->as_number(0.5));
+                if (auto* v = params->get("turbulence"))          ev.turbulence = static_cast<float>(v->as_number(0.25));
+                if (auto* v = params->get("step_inside_scale"))   ev.step_inside_scale = static_cast<float>(v->as_number(4.0));
                 if (auto* v = params->get("passthrough_opacity")) ev.passthrough_opacity = static_cast<float>(v->as_number(1.0));
                 if (auto* uv = params->get("origin_screen_uv"); uv && uv->type == JsonValue::Type::Array && uv->arr.size() >= 2) {
                     ev.local_pos.x = static_cast<float>(uv->arr[0].as_number());
                     ev.local_pos.y = static_cast<float>(uv->arr[1].as_number());
+                }
+                if (auto* vel = params->get("velocity"); vel && vel->type == JsonValue::Type::Array && vel->arr.size() >= 3) {
+                    ev.velocity.x = static_cast<float>(vel->arr[0].as_number());
+                    ev.velocity.y = static_cast<float>(vel->arr[1].as_number());
+                    ev.velocity.z = static_cast<float>(vel->arr[2].as_number());
+                }
+                if (auto* col = params->get("color_rgb"); col && col->type == JsonValue::Type::Array && col->arr.size() >= 3) {
+                    ev.color.r = static_cast<uint8_t>(std::clamp(col->arr[0].as_number(180.0), 0.0, 255.0));
+                    ev.color.g = static_cast<uint8_t>(std::clamp(col->arr[1].as_number(215.0), 0.0, 255.0));
+                    ev.color.b = static_cast<uint8_t>(std::clamp(col->arr[2].as_number(255.0), 0.0, 255.0));
                 }
             }
 
@@ -414,10 +433,16 @@ void xrm_engine_tick(xrm_engine_t* eng, double device_time_ms, xrm_frame_output_
             xrm::copy_str(dst.id, XRM_ID_MAX_LEN, ev.id);
             xrm::copy_str(dst.asset_id, XRM_ID_MAX_LEN, ev.asset_id);
             xrm::copy_str(dst.effect_name, XRM_ID_MAX_LEN, ev.effect_name);
-            dst.type     = ev.type;
-            dst.anchor   = ev.anchor;
-            dst.start_ms = ev.start_ms;
-            dst.end_ms   = ev.end_ms;
+            xrm::copy_str(dst.spz_uri, XRM_URI_MAX_LEN, ev.spz_uri);
+            dst.type              = ev.type;
+            dst.anchor            = ev.anchor;
+            dst.start_ms          = ev.start_ms;
+            dst.end_ms            = ev.end_ms;
+            dst.velocity          = ev.velocity;
+            dst.color             = ev.color;
+            dst.density           = ev.density;
+            dst.turbulence        = ev.turbulence;
+            dst.step_inside_scale = ev.step_inside_scale;
 
             const double dur = std::max(1.0, static_cast<double>(ev.end_ms - ev.start_ms));
             dst.progress = static_cast<float>(std::clamp((pts_ms - ev.start_ms) / dur, 0.0, 1.0));

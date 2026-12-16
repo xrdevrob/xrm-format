@@ -110,11 +110,17 @@ struct TimelineEvent {
     std::string id;
     std::string asset_id;
     std::string effect_name;
+    std::string spz_uri;
     xrm_event_type_t type = XRM_EVENT_UNKNOWN;
     xrm_anchor_t anchor = XRM_ANCHOR_SCREEN_FRAME;
     uint32_t start_ms = 0;
     uint32_t end_ms = 0;
     xrm_vec3_t local_pos{0, 0, 0};
+    xrm_vec3_t velocity{0, -0.5f, 0};
+    xrm_rgb_t  color{180, 215, 255};
+    float density = 0.5f;
+    float turbulence = 0.25f;
+    float step_inside_scale = 4.0f;
     float scale = 1.0f;
     float intensity = 1.0f;
     float passthrough_opacity = 1.0f;

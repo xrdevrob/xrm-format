@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define XRM_API_VERSION_MAJOR 1
-#define XRM_API_VERSION_MINOR 0
+#define XRM_API_VERSION_MINOR 1
 
 #define XRM_MAX_LIGHTING_ZONES 64
 #define XRM_MAX_ACTIVE_EVENTS  32
@@ -42,7 +42,10 @@ typedef enum xrm_event_type_t {
     XRM_EVENT_ROOM_SHADER = 1,
     XRM_EVENT_ENTITY_SPAWN = 2,
     XRM_EVENT_ENVIRONMENT_TRANSITION = 3,
-    XRM_EVENT_HAPTIC = 4
+    XRM_EVENT_HAPTIC = 4,
+    XRM_EVENT_ATMOSPHERIC_FIELD = 5,   /* v1.1: parametric GPU particle/weather field (rain, snow, embers, starfield, bubbles) */
+    XRM_EVENT_SURFACE_PROJECTION = 6,  /* v1.1: light/caustic/foliage/shockwave projection onto room planes */
+    XRM_EVENT_PORTAL_WORLD = 7         /* v1.1: .spz 3D Gaussian Splat portal window + optional step-inside world */
 } xrm_event_type_t;
 
 typedef enum xrm_sync_state_t {
@@ -112,12 +115,18 @@ typedef struct xrm_active_event_t {
     char             id[XRM_ID_MAX_LEN];
     char             asset_id[XRM_ID_MAX_LEN];
     char             effect_name[XRM_ID_MAX_LEN];
+    char             spz_uri[XRM_URI_MAX_LEN];    /* v1.1: embedded .spz Gaussian Splat world path for PORTAL_WORLD */
     xrm_event_type_t type;
     xrm_anchor_t     anchor;
     uint32_t         start_ms;
     uint32_t         end_ms;
     float            progress;           /* Normalized 0..1 within event window */
     xrm_vec3_t       world_pos;          /* Resolved world position via room-anchor solver */
+    xrm_vec3_t       velocity;           /* v1.1: atmospheric field flow vector (m/s) */
+    xrm_rgb_t        color;              /* v1.1: primary tint RGB for particles / projection / portal rim */
+    float            density;            /* v1.1: normalized 0..1 particle/effect density */
+    float            turbulence;         /* v1.1: normalized 0..1 curl/noise turbulence */
+    float            step_inside_scale;  /* v1.1: world scale when viewer activates Step Inside on a .spz portal */
     float            scale;
     float            intensity;
     float            passthrough_opacity;/* Target passthrough opacity [0..1] */

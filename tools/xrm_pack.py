@@ -207,15 +207,31 @@ def build_default_chunks(duration_ms: int) -> list[tuple[dict, dict]]:
         "events": [
             {
                 "id": "evt_wall_shockwave",
-                "type": "room_shader",
+                "type": "surface_projection",
                 "anchor": "screen_wall",
                 "start_ms": t_crack_start,
                 "end_ms": t_crack_end,
                 "params": {
                     "effect": "radial_fracture_ripple",
                     "origin_screen_uv": [0.15, -0.05],
+                    "color_rgb": [245, 118, 52],
                     "intensity": 0.85,
                     "passthrough_opacity": 0.65,
+                },
+            },
+            {
+                "id": "evt_ember_field",
+                "type": "atmospheric_field",
+                "anchor": "room_bounds",
+                "start_ms": t_crack_start,
+                "end_ms": t_critter_end,
+                "params": {
+                    "sprite_kind": "embers",
+                    "color_rgb": [255, 148, 68],
+                    "velocity": [0.12, 0.35, 0.08],
+                    "density": 0.65,
+                    "turbulence": 0.4,
+                    "intensity": 0.8,
                 },
             },
             {
@@ -236,13 +252,16 @@ def build_default_chunks(duration_ms: int) -> list[tuple[dict, dict]]:
                 },
             },
             {
-                "id": "evt_room_takeover",
-                "type": "environment_transition",
-                "anchor": "room_bounds",
+                "id": "evt_portal_cosmos",
+                "type": "portal_world",
+                "anchor": "screen_wall",
                 "start_ms": t_env_start,
                 "end_ms": t_env_end,
                 "params": {
-                    "preset": "underwater_caustics_volumetric",
+                    "preset": "orbital_cosmos",
+                    "spz_uri": "assets/worlds/orbital_cosmos.spz",
+                    "color_rgb": [88, 175, 255],
+                    "step_inside_scale": 4.2,
                     "intensity": 0.9,
                     "passthrough_opacity": 0.2,
                 },
