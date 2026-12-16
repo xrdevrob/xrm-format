@@ -1,0 +1,11 @@
+build/
+.build/
+.swiftpm/
+demo_out/
+__pycache__/
+*.pyc
+.DS_Store
+*.o
+*.a
+*.so
+*.dylib

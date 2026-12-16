@@ -1,0 +1,157 @@
+#include "xrm/xrm.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+#define CHECK(cond, msg)                                                           \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+            return 1;                                                              \
+        }                                                                          \
+    } while (0)
+
+int main(int argc, char** argv) {
+    const char* xrm_path = (argc >= 2) ? argv[1] : "demo_out/demo.xrm";
+    const char* pcm_path = (argc >= 3) ? argv[2] : "demo_out/demo_16khz.f32";
+
+    std::printf("=== Testing libxrmcore on %s ===\n", xrm_path);
+
+    // 1. Open uncompressed .xrm archive
+    xrm_error_t err = XRM_OK;
+    xrm_pack_t* pack = xrm_pack_open_file(xrm_path, &err);
+    CHECK(pack != nullptr && err == XRM_OK, "Failed to open .xrm archive");
+
+    xrm_pack_info_t info{};
+    CHECK(xrm_pack_get_info(pack, &info) == XRM_OK, "Failed to read pack info");
+    std::printf("Pack loaded: id='%s', title='%s', %.3f fps, %u ms, rec_hz(AVP=%u, Quest=%u)\n",
+                info.id, info.title, info.nominal_fps, info.duration_ms,
+                info.rec_hz_visionos, info.rec_hz_quest);
+
+    CHECK(info.has_lighting, "Expected lighting.lgt track");
+    CHECK(info.has_audio_fp, "Expected audio.afp index");
+    CHECK(info.chunk_count >= 1, "Expected at least 1 timeline chunk");
+    CHECK(info.rec_hz_visionos == 96 && info.rec_hz_quest == 72, "Expected 24fps cinema cadence hints");
+
+    // 2. Verify zero-copy entry lookup
+    const uint8_t* raw_ptr = nullptr;
+    size_t raw_size = 0;
+    CHECK(xrm_pack_get_entry(pack, "manifest.json", &raw_ptr, &raw_size) == XRM_OK && raw_size > 20,
+          "Zero-copy manifest.json lookup failed");
+
+    // 3. Configure room via 2-corner real-TV pinch calibration
+    xrm_engine_t* eng = xrm_engine_create(pack);
+    CHECK(eng != nullptr, "Failed to create engine");
+
+    xrm_room_state_t room{};
+    xrm_screen_from_two_corners(
+        {-0.8f, 1.75f, -2.5f}, // top-left corner of a 65" TV on wall
+        { 0.8f, 0.85f, -2.5f}, // bottom-right corner
+        { 0.0f, 1.25f,  0.0f}, // viewer seated 2.5m away
+        &room.screen);
+    room.floor_y_m = 0.0f;
+    room.ceiling_y_m = 2.6f;
+    room.viewer_head_pos = {0.0f, 1.25f, 0.0f};
+    room.viewer_head_forward = {0.0f, 0.0f, -1.0f};
+    room.viewer_palm_open = true;
+    room.viewer_palm_pos = {0.05f, 1.22f, -1.4f}; // Hand reached out toward hero prop
+    xrm_engine_set_room(eng, &room);
+
+    CHECK(std::fabs(room.screen.width_m - 1.6f) < 1e-3f, "TV width calibration mismatch");
+    CHECK(std::fabs(room.screen.height_m - 0.9f) < 1e-3f, "TV height calibration mismatch");
+    CHECK(room.screen.normal.z > 0.99f, "TV normal should face viewer (+Z)");
+
+    // 4. Test Mode A: Direct virtual-screen playback & Ambilight color transitions
+    xrm_frame_output_t frame{};
+
+    // Chapter 1 (t = 2.5s): Red/Orange dominant + wall shockwave event active
+    xrm_engine_set_direct_pts(eng, 2500.0, 1000.0, true);
+    xrm_engine_tick(eng, 1000.0, &frame);
+    CHECK(frame.has_lighting && frame.lighting.total_zones == 26, "Expected 26 Ambilight zones");
+    std::printf("t=2.5s Ambilight zone[0] RGB=(%u,%u,%u) bass=%u active_events=%u\n",
+                frame.lighting.zones[0].r, frame.lighting.zones[0].g, frame.lighting.zones[0].b,
+                frame.lighting.bass_energy, frame.active_event_count);
+    CHECK(frame.lighting.zones[0].r > 180 && frame.lighting.zones[0].b < 80, "Chapter 1 should be red/orange");
+    CHECK(frame.active_event_count >= 1, "Expected wall shockwave event at t=2.5s");
+
+    // Chapter 2 (t = 7.5s): Deep Cyan underwater + hero breakout + palm interaction active
+    xrm_engine_set_direct_pts(eng, 7500.0, 6000.0, true);
+    xrm_engine_tick(eng, 6000.0, &frame);
+    std::printf("t=7.5s Ambilight zone[0] RGB=(%u,%u,%u) active_events=%u\n",
+                frame.lighting.zones[0].r, frame.lighting.zones[0].g, frame.lighting.zones[0].b,
+                frame.active_event_count);
+    CHECK(frame.lighting.zones[0].b > 180 && frame.lighting.zones[0].r < 80, "Chapter 2 should be cyan/blue");
+    bool saw_palm_trigger = false;
+    for (uint32_t i = 0; i < frame.active_event_count; ++i) {
+        if (std::strcmp(frame.active_events[i].id, "evt_hero_breakout") == 0) {
+            saw_palm_trigger = frame.active_events[i].interaction_active;
+        }
+    }
+    CHECK(saw_palm_trigger, "Expected viewer_palm_open trigger to fire on evt_hero_breakout");
+
+    // 5. Test Mode B: Real-TV on-device audio-fingerprint sync with simulated living-room noise!
+    std::ifstream pcm_ifs(pcm_path, std::ios::binary | std::ios::ate);
+    CHECK(pcm_ifs.good(), "Failed to open exported 16kHz PCM for real-TV sync test");
+    const size_t total_samples = static_cast<size_t>(pcm_ifs.tellg()) / sizeof(float);
+    pcm_ifs.seekg(0, std::ios::beg);
+    std::vector<float> movie_pcm(total_samples);
+    pcm_ifs.read(reinterpret_cast<char*>(movie_pcm.data()),
+                 static_cast<std::streamsize>(total_samples * sizeof(float)));
+
+    // Create a fresh engine with ZERO knowledge of playback time
+    xrm_engine_t* tv_eng = xrm_engine_create(pack);
+    xrm_engine_set_room(tv_eng, &room);
+
+    // Take a 3.0-second slice starting at true movie time = 6,250 ms and add simulated room noise
+    const double true_start_ms = 6250.0;
+    const size_t slice_start = static_cast<size_t>(true_start_ms * 16.0);
+    const size_t slice_len   = 16000 * 3; // 3 seconds
+    CHECK(slice_start + slice_len <= movie_pcm.size(), "Test audio slice out of range");
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> room_noise(0.0f, 0.025f);
+    std::vector<float> noisy_mic(slice_len);
+    for (size_t i = 0; i < slice_len; ++i) {
+        noisy_mic[i] = movie_pcm[slice_start + i] * 0.75f + room_noise(rng);
+    }
+
+    // Feed audio in realistic 500ms mic chunks
+    xrm_sync_status_t sync{};
+    double dev_clock_ms = 10000.0;
+    const size_t chunk_samples = 8000; // 500ms at 16kHz
+    bool locked = false;
+    for (size_t off = 0; off < slice_len; off += chunk_samples) {
+        dev_clock_ms += 500.0;
+        if (xrm_engine_push_mic_pcm(tv_eng, noisy_mic.data() + off, chunk_samples, dev_clock_ms, &sync)) {
+            locked = true;
+        }
+    }
+
+    const double expected_end_pts_ms = true_start_ms + 3000.0; // 9,250 ms
+    const double sync_err_ms = std::fabs(sync.estimated_pts_ms - expected_end_pts_ms);
+    std::printf("Real-TV noisy mic sync: state=%d, estimated=%.1f ms, true=%.1f ms, error=%.1f ms (votes=%u, conf=%.2f)\n",
+                static_cast<int>(sync.state), sync.estimated_pts_ms, expected_end_pts_ms,
+                sync_err_ms, sync.matched_votes, sync.confidence);
+
+    CHECK(locked && sync.state == XRM_SYNC_LOCKED, "Audio-fingerprint engine failed to lock onto noisy TV audio");
+    CHECK(sync_err_ms < 75.0, "Audio-fingerprint sync error exceeded 75ms tolerance");
+
+    // Test pause detection on silence
+    std::vector<float> silence(8000, 0.0f);
+    dev_clock_ms += 500.0;
+    xrm_engine_push_mic_pcm(tv_eng, silence.data(), silence.size(), dev_clock_ms, &sync);
+    CHECK(sync.state == XRM_SYNC_PAUSED, "Expected silence to transition real-TV sync to PAUSED");
+
+    xrm_engine_destroy(tv_eng);
+    xrm_engine_destroy(eng);
+    xrm_pack_close(pack);
+
+    std::printf("ALL libxrmcore TESTS PASSED!\n");
+    return 0;
+}
