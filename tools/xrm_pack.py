@@ -70,6 +70,18 @@ def generate_demo_video(out_mp4: Path) -> None:
     ])
 
 
+def has_audio_stream(video_path: Path) -> bool:
+    raw = run([
+        "ffprobe", "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_type",
+        "-of", "json",
+        str(video_path),
+    ], capture=True)
+    info = json.loads(raw.decode("utf-8"))
+    return len(info.get("streams", [])) > 0
+
+
 def probe_video(video_path: Path) -> tuple[float, int]:
     raw = run([
         "ffprobe", "-v", "error",
@@ -114,13 +126,17 @@ def extract_lighting_and_haptics(
     ])
 
     # Extract low-passed bass envelope (20-150Hz) at 4000Hz f32le for fast energy computation
-    bass_pcm_path = work_dir / "bass_4khz.f32"
-    run([
-        "ffmpeg", "-y", "-i", str(video_path),
-        "-vn", "-af", "lowpass=f=150,highpass=f=20",
-        "-ac", "1", "-ar", "4000", "-f", "f32le",
-        str(bass_pcm_path),
-    ])
+    bass_samples: tuple[float, ...] = ()
+    if has_audio_stream(video_path):
+        bass_pcm_path = work_dir / "bass_4khz.f32"
+        run([
+            "ffmpeg", "-y", "-i", str(video_path),
+            "-vn", "-af", "lowpass=f=150,highpass=f=20",
+            "-ac", "1", "-ar", "4000", "-f", "f32le",
+            str(bass_pcm_path),
+        ])
+        bass_raw = bass_pcm_path.read_bytes()
+        bass_samples = struct.unpack(f"<{len(bass_raw) // 4}f", bass_raw)
 
     rgb_bytes = rgb_path.read_bytes()
     frame_bytes = w * h * 3
@@ -128,8 +144,6 @@ def extract_lighting_and_haptics(
     if frame_count == 0:
         raise RuntimeError("No video frames extracted")
 
-    bass_raw = bass_pcm_path.read_bytes()
-    bass_samples = struct.unpack(f"<{len(bass_raw) // 4}f", bass_raw)
     samples_per_frame = 4000.0 / fps
 
     # Precompute clockwise perimeter pixel coordinates: top (8), right (5), bottom (8), left (5)
@@ -285,20 +299,25 @@ def compile_xrm(
     with tempfile.TemporaryDirectory(prefix="xrm_build_") as tmp:
         work = Path(tmp)
 
-        # 1. Extract 16kHz mono float32 PCM & build binary audio.afp via native libxrmcore CLI
-        pcm_path = work / "audio_16khz.f32"
-        run([
-            "ffmpeg", "-y", "-i", str(video_path),
-            "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le",
-            str(pcm_path),
-        ])
-        if export_pcm is not None:
-            export_pcm.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(pcm_path, export_pcm)
+        # 1. Extract 16kHz mono float32 PCM & build binary audio.afp via native libxrmcore CLI (if audio exists)
+        has_audio = has_audio_stream(video_path)
+        afp_path: Path | None = None
+        if has_audio:
+            pcm_path = work / "audio_16khz.f32"
+            run([
+                "ffmpeg", "-y", "-i", str(video_path),
+                "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le",
+                str(pcm_path),
+            ])
+            if export_pcm is not None:
+                export_pcm.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(pcm_path, export_pcm)
 
-        afp_path = work / "audio.afp"
-        afp_out = run([str(afp_indexer), str(pcm_path), str(duration_ms), str(afp_path)], capture=True)
-        print(f"[xrm_pack] {afp_out.decode('utf-8').strip()}")
+            afp_path = work / "audio.afp"
+            afp_out = run([str(afp_indexer), str(pcm_path), str(duration_ms), str(afp_path)], capture=True)
+            print(f"[xrm_pack] {afp_out.decode('utf-8').strip()}")
+        else:
+            print("[xrm_pack] Source video has no audio stream; omitting sync/audio.afp")
 
         # 2. Extract binary lighting.lgt & auto-bass haptics.json
         lgt_path, haptics = extract_lighting_and_haptics(video_path, fps, work)
@@ -306,17 +325,20 @@ def compile_xrm(
 
         # 3. Build chunks & manifest
         chunks = build_default_chunks(duration_ms)
+        media_block: dict = {
+            "duration_ms": duration_ms,
+            "nominal_fps": round(fps, 3),
+            "recommended_refresh_hz": recommend_hz(fps),
+        }
+        if afp_path is not None:
+            media_block["audio_fingerprint"] = "sync/audio.afp"
+
         manifest = {
             "format": "xrm",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "id": pack_id,
             "title": title,
-            "media": {
-                "duration_ms": duration_ms,
-                "nominal_fps": round(fps, 3),
-                "recommended_refresh_hz": recommend_hz(fps),
-                "audio_fingerprint": "sync/audio.afp",
-            },
+            "media": media_block,
             "modes_supported": ["real_tv_mr", "virtual_screen_mr", "full_immersive_vr"],
             "global_tracks": {
                 "lighting": {
@@ -333,7 +355,8 @@ def compile_xrm(
         out_xrm.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(out_xrm, mode="w", compression=zipfile.ZIP_STORED) as zf:
             zf.writestr("manifest.json", json.dumps(manifest, indent=2).encode("utf-8"))
-            zf.write(afp_path, "sync/audio.afp")
+            if afp_path is not None:
+                zf.write(afp_path, "sync/audio.afp")
             zf.write(lgt_path, "tracks/lighting.lgt")
             zf.writestr("tracks/haptics.json", json.dumps({"events": haptics}, indent=2).encode("utf-8"))
             for meta, body in chunks:
