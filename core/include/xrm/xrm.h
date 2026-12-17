@@ -152,15 +152,29 @@ typedef struct xrm_frame_output_t {
 typedef struct xrm_pack_t   xrm_pack_t;
 typedef struct xrm_engine_t xrm_engine_t;
 
+/* Byte-range reader callback for HTTP Range / remote streaming of uncompressed .xrm containers.
+ * Returns number of bytes actually read into `dst` (must equal `len` for success). */
+typedef size_t (*xrm_read_range_fn)(void* user_data, uint64_t offset, uint8_t* dst, size_t len);
+typedef void   (*xrm_stream_close_fn)(void* user_data);
+
 /* Pack loading & inspection (uncompressed ZIP_STORED .xrm container) */
 xrm_pack_t* xrm_pack_open_file(const char* path, xrm_error_t* out_err);
 xrm_pack_t* xrm_pack_open_memory(const uint8_t* data, size_t size, xrm_error_t* out_err);
+xrm_pack_t* xrm_pack_open_stream(uint64_t total_size,
+                                 xrm_read_range_fn read_fn,
+                                 xrm_stream_close_fn close_fn,
+                                 void* user_data,
+                                 xrm_error_t* out_err);
 void        xrm_pack_close(xrm_pack_t* pack);
 xrm_error_t xrm_pack_get_info(const xrm_pack_t* pack, xrm_pack_info_t* out_info);
 
-/* Direct zero-copy access to embedded asset bytes (e.g. .glb or .usdz inside .xrm) */
+/* Direct zero-copy (or on-demand range-streamed) access to embedded asset bytes (e.g. .glb, .usdz, .spz) */
 xrm_error_t xrm_pack_get_entry(const xrm_pack_t* pack, const char* entry_path,
                                const uint8_t** out_ptr, size_t* out_size);
+
+/* Query the uncompressed byte range [offset, offset+size) of an entry inside the .xrm container */
+xrm_error_t xrm_pack_get_entry_range(const xrm_pack_t* pack, const char* entry_path,
+                                     uint64_t* out_offset, size_t* out_size);
 
 /* Runtime playback & sync engine */
 xrm_engine_t* xrm_engine_create(const xrm_pack_t* pack);
@@ -178,6 +192,13 @@ void xrm_engine_set_direct_pts(xrm_engine_t* eng, double pts_ms, double device_t
 /* Mode B: Real-TV / projector on-device audio-fingerprint sync (16kHz mono float PCM [-1..1]) */
 bool xrm_engine_push_mic_pcm(xrm_engine_t* eng, const float* samples_16khz, size_t sample_count,
                              double device_time_ms, xrm_sync_status_t* out_status);
+
+/* Query current PLL sync state & estimated movie PTS at device_time_ms */
+void xrm_engine_get_sync_status(const xrm_engine_t* eng, double device_time_ms,
+                                xrm_sync_status_t* out_status);
+
+/* Clear mic buffer and unlock Real-TV audio-fingerprint PLL */
+void xrm_engine_reset_sync(xrm_engine_t* eng);
 
 /* Per-VSync frame evaluation (<0.2ms, zero heap allocations) */
 void xrm_engine_tick(xrm_engine_t* eng, double device_time_ms, xrm_frame_output_t* out_frame);

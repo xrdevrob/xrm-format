@@ -142,11 +142,74 @@ int main(int argc, char** argv) {
     CHECK(locked && sync.state == XRM_SYNC_LOCKED, "Audio-fingerprint engine failed to lock onto noisy TV audio");
     CHECK(sync_err_ms < 75.0, "Audio-fingerprint sync error exceeded 75ms tolerance");
 
-    // Test pause detection on silence
-    std::vector<float> silence(8000, 0.0f);
+    // Test silence hysteresis (200ms brief dip stays LOCKED; 500ms silence pauses)
+    std::vector<float> short_silence(3200, 0.0f); // 200ms
+    dev_clock_ms += 200.0;
+    xrm_engine_push_mic_pcm(tv_eng, short_silence.data(), short_silence.size(), dev_clock_ms, &sync);
+    CHECK(sync.state == XRM_SYNC_LOCKED, "Brief 200ms dialogue dip should keep real-TV sync LOCKED");
+
+    std::vector<float> silence(8000, 0.0f); // 500ms
     dev_clock_ms += 500.0;
     xrm_engine_push_mic_pcm(tv_eng, silence.data(), silence.size(), dev_clock_ms, &sync);
-    CHECK(sync.state == XRM_SYNC_PAUSED, "Expected silence to transition real-TV sync to PAUSED");
+    CHECK(sync.state == XRM_SYNC_PAUSED, "Expected sustained silence to transition real-TV sync to PAUSED");
+
+    // Verify sync status query & reset
+    xrm_sync_status_t queried{};
+    xrm_engine_get_sync_status(tv_eng, dev_clock_ms + 100.0, &queried);
+    CHECK(queried.state == XRM_SYNC_PAUSED, "Expected get_sync_status to report PAUSED");
+    xrm_engine_reset_sync(tv_eng);
+    xrm_engine_get_sync_status(tv_eng, dev_clock_ms + 200.0, &queried);
+    CHECK(queried.state == XRM_SYNC_UNLOCKED, "Expected reset_sync to transition to UNLOCKED");
+
+    // 6. Test byte-range streaming backend (xrm_pack_open_stream) simulating HTTP Range requests
+    {
+        std::ifstream raw_ifs(xrm_path, std::ios::binary | std::ios::ate);
+        CHECK(raw_ifs.good(), "Failed to open .xrm for byte-range stream test");
+        const size_t file_sz = static_cast<size_t>(raw_ifs.tellg());
+        raw_ifs.seekg(0, std::ios::beg);
+        struct MemRangeCtx {
+            std::vector<uint8_t> bytes;
+            size_t range_calls = 0;
+            size_t bytes_fetched = 0;
+        };
+        auto* ctx = new MemRangeCtx();
+        ctx->bytes.resize(file_sz);
+        raw_ifs.read(reinterpret_cast<char*>(ctx->bytes.data()), static_cast<std::streamsize>(file_sz));
+
+        auto range_read = [](void* ud, uint64_t off, uint8_t* dst, size_t len) -> size_t {
+            auto* c = static_cast<MemRangeCtx*>(ud);
+            if (off >= c->bytes.size()) return 0;
+            const size_t avail = std::min(len, c->bytes.size() - static_cast<size_t>(off));
+            std::memcpy(dst, c->bytes.data() + off, avail);
+            ++c->range_calls;
+            c->bytes_fetched += avail;
+            return avail;
+        };
+        auto range_close = [](void* ud) { delete static_cast<MemRangeCtx*>(ud); };
+
+        xrm_error_t serr = XRM_OK;
+        xrm_pack_t* spack = xrm_pack_open_stream(file_sz, range_read, range_close, ctx, &serr);
+        CHECK(spack != nullptr && serr == XRM_OK, "xrm_pack_open_stream failed");
+
+        xrm_pack_info_t sinfo{};
+        CHECK(xrm_pack_get_info(spack, &sinfo) == XRM_OK, "stream pack info failed");
+        CHECK(std::strcmp(sinfo.id, info.id) == 0 && sinfo.chunk_count == info.chunk_count,
+              "stream pack info mismatch");
+
+        uint64_t m_off = 0;
+        size_t m_sz = 0;
+        CHECK(xrm_pack_get_entry_range(spack, "manifest.json", &m_off, &m_sz) == XRM_OK && m_sz == raw_size,
+              "stream get_entry_range mismatch");
+
+        const uint8_t* s_ptr = nullptr;
+        size_t s_sz = 0;
+        CHECK(xrm_pack_get_entry(spack, "manifest.json", &s_ptr, &s_sz) == XRM_OK &&
+              s_sz == raw_size && std::memcmp(s_ptr, raw_ptr, raw_size) == 0,
+              "stream manifest.json bytes mismatch");
+        std::printf("Byte-range stream test: %zu range calls, %zu bytes fetched (file=%zu bytes)\n",
+                    ctx->range_calls, ctx->bytes_fetched, file_sz);
+        xrm_pack_close(spack);
+    }
 
     xrm_engine_destroy(tv_eng);
     xrm_engine_destroy(eng);

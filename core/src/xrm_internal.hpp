@@ -3,6 +3,8 @@
 #include "xrm/xrm.h"
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -10,18 +12,40 @@
 namespace xrm {
 
 struct ZipEntryView {
-    size_t offset = 0;
-    size_t size = 0;
+    uint64_t lfh_offset = 0;
+    uint64_t data_offset = 0; // Resolved lazily in streaming mode if data_offset == UINT64_MAX
+    size_t   size = 0;
+    bool     data_offset_known = false;
 };
 
 struct ZipArchive {
     std::vector<uint8_t> owned_storage;
-    const uint8_t* data = nullptr;
-    size_t size = 0;
-    std::unordered_map<std::string, ZipEntryView> entries;
+    void*                mmap_ptr = nullptr;
+    size_t               mmap_size = 0;
+    const uint8_t*       data = nullptr;
+    size_t               size = 0;
+
+    // Optional byte-range streaming backend (for HTTP Range / remote .xrm playback)
+    bool                 is_stream = false;
+    uint64_t             stream_total_size = 0;
+    xrm_read_range_fn    read_fn = nullptr;
+    xrm_stream_close_fn  close_fn = nullptr;
+    void*                stream_user_data = nullptr;
+    mutable std::mutex   stream_mu;
+    mutable std::unordered_map<std::string, std::unique_ptr<std::vector<uint8_t>>> stream_cache;
+
+    mutable std::unordered_map<std::string, ZipEntryView> entries;
+
+    ~ZipArchive();
+    void release_resources();
 
     bool parse(const uint8_t* ptr, size_t len);
+    bool parse_stream(uint64_t total_size,
+                      xrm_read_range_fn rfn,
+                      xrm_stream_close_fn cfn,
+                      void* user_data);
     bool get_entry(const std::string& name, const uint8_t*& out_ptr, size_t& out_size) const;
+    bool get_entry_range(const std::string& name, uint64_t& out_offset, size_t& out_size) const;
 };
 
 // Lightweight JSON DOM for manifest & chunks (zero external deps)

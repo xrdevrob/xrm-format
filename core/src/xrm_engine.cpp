@@ -5,6 +5,13 @@
 #include <cstring>
 #include <fstream>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace xrm {
 
 namespace {
@@ -189,9 +196,14 @@ struct xrm_engine_t {
     xrm_sync_state_t sync_state = XRM_SYNC_UNLOCKED;
     double           anchor_pts_ms = 0.0;
     double           anchor_dev_ms = 0.0;
+    double           clock_rate = 1.0; // Estimated TV/device crystal ratio [0.998..1.002]
     bool             is_playing = false;
     float            last_confidence = 0.0f;
     uint32_t         last_votes = 0;
+
+    // Silence hysteresis & channel-change unlock detection for real-TV mode
+    double           consecutive_silence_ms = 0.0;
+    double           unmatched_audio_ms = 0.0;
 
     // Rolling 4-second 16kHz mic buffer for real-TV audio-fingerprint sync
     static constexpr size_t kMicWindowSamples = 16000 * 4;
@@ -206,19 +218,51 @@ xrm_pack_t* xrm_pack_open_file(const char* path, xrm_error_t* out_err) {
         if (out_err) *out_err = XRM_ERR_INVALID_ARG;
         return nullptr;
     }
+
+    auto* pack = new xrm_pack_t();
+
+#if !defined(_WIN32)
+    const int fd = ::open(path, O_RDONLY);
+    if (fd >= 0) {
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+            const size_t sz = static_cast<size_t>(st.st_size);
+            void* mapped = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            ::close(fd);
+            if (mapped != MAP_FAILED) {
+                pack->archive.mmap_ptr  = mapped;
+                pack->archive.mmap_size = sz;
+                if (!pack->archive.parse(static_cast<const uint8_t*>(mapped), sz)) {
+                    delete pack;
+                    if (out_err) *out_err = XRM_ERR_BAD_ARCHIVE;
+                    return nullptr;
+                }
+                if (!xrm::load_pack_internal(pack, out_err)) {
+                    delete pack;
+                    return nullptr;
+                }
+                return pack;
+            }
+        } else {
+            ::close(fd);
+        }
+    }
+#endif
+
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
+        delete pack;
         if (out_err) *out_err = XRM_ERR_IO;
         return nullptr;
     }
     const auto sz = ifs.tellg();
     if (sz <= 0) {
+        delete pack;
         if (out_err) *out_err = XRM_ERR_BAD_ARCHIVE;
         return nullptr;
     }
     ifs.seekg(0, std::ios::beg);
 
-    auto* pack = new xrm_pack_t();
     pack->archive.owned_storage.resize(static_cast<size_t>(sz));
     if (!ifs.read(reinterpret_cast<char*>(pack->archive.owned_storage.data()), sz)) {
         delete pack;
@@ -257,6 +301,29 @@ xrm_pack_t* xrm_pack_open_memory(const uint8_t* data, size_t size, xrm_error_t* 
     return pack;
 }
 
+xrm_pack_t* xrm_pack_open_stream(uint64_t total_size,
+                                 xrm_read_range_fn read_fn,
+                                 xrm_stream_close_fn close_fn,
+                                 void* user_data,
+                                 xrm_error_t* out_err) {
+    if (!read_fn || total_size < 22) {
+        if (close_fn) close_fn(user_data);
+        if (out_err) *out_err = XRM_ERR_INVALID_ARG;
+        return nullptr;
+    }
+    auto* pack = new xrm_pack_t();
+    if (!pack->archive.parse_stream(total_size, read_fn, close_fn, user_data)) {
+        delete pack;
+        if (out_err) *out_err = XRM_ERR_BAD_ARCHIVE;
+        return nullptr;
+    }
+    if (!xrm::load_pack_internal(pack, out_err)) {
+        delete pack;
+        return nullptr;
+    }
+    return pack;
+}
+
 void xrm_pack_close(xrm_pack_t* pack) {
     delete pack;
 }
@@ -271,6 +338,15 @@ xrm_error_t xrm_pack_get_entry(const xrm_pack_t* pack, const char* entry_path,
                                const uint8_t** out_ptr, size_t* out_size) {
     if (!pack || !entry_path || !out_ptr || !out_size) return XRM_ERR_INVALID_ARG;
     if (!pack->archive.get_entry(entry_path, *out_ptr, *out_size)) {
+        return XRM_ERR_NOT_FOUND;
+    }
+    return XRM_OK;
+}
+
+xrm_error_t xrm_pack_get_entry_range(const xrm_pack_t* pack, const char* entry_path,
+                                     uint64_t* out_offset, size_t* out_size) {
+    if (!pack || !entry_path || !out_offset || !out_size) return XRM_ERR_INVALID_ARG;
+    if (!pack->archive.get_entry_range(entry_path, *out_offset, *out_size)) {
         return XRM_ERR_NOT_FOUND;
     }
     return XRM_OK;
@@ -308,9 +384,12 @@ void xrm_engine_set_direct_pts(xrm_engine_t* eng, double pts_ms, double device_t
     if (!eng) return;
     eng->anchor_pts_ms = pts_ms;
     eng->anchor_dev_ms = device_time_ms;
+    eng->clock_rate    = 1.0;
     eng->is_playing    = is_playing;
     eng->sync_state    = is_playing ? XRM_SYNC_LOCKED : XRM_SYNC_PAUSED;
     eng->last_confidence = 1.0f;
+    eng->consecutive_silence_ms = 0.0;
+    eng->unmatched_audio_ms = 0.0;
 }
 
 bool xrm_engine_push_mic_pcm(xrm_engine_t* eng, const float* samples_16khz, size_t sample_count,
@@ -318,6 +397,8 @@ bool xrm_engine_push_mic_pcm(xrm_engine_t* eng, const float* samples_16khz, size
     if (!eng || !samples_16khz || sample_count == 0 || !eng->pack->audio_fp.valid) {
         return false;
     }
+
+    const double chunk_dur_ms = static_cast<double>(sample_count) * 1000.0 / 16000.0;
 
     // Check RMS energy to detect silence / paused TV
     double sum_sq = 0.0;
@@ -334,30 +415,33 @@ bool xrm_engine_push_mic_pcm(xrm_engine_t* eng, const float* samples_16khz, size
     eng->mic_window_end_dev_ms = device_time_ms;
 
     if (rms < 0.002) {
-        if (eng->sync_state == XRM_SYNC_LOCKED) {
-            // Freeze current PTS on silence
-            eng->anchor_pts_ms = eng->anchor_pts_ms + (device_time_ms - eng->anchor_dev_ms);
+        eng->consecutive_silence_ms += chunk_dur_ms;
+        // Require >= 450ms cumulative silence before pausing (avoids flickering on 250ms dialogue beats)
+        if (eng->sync_state == XRM_SYNC_LOCKED && eng->consecutive_silence_ms >= 450.0) {
+            eng->anchor_pts_ms = eng->anchor_pts_ms + (device_time_ms - eng->anchor_dev_ms) * eng->clock_rate;
             eng->anchor_dev_ms = device_time_ms;
             eng->is_playing = false;
             eng->sync_state = XRM_SYNC_PAUSED;
         }
         if (out_status) {
-            out_status->state = eng->sync_state;
-            out_status->estimated_pts_ms = eng->anchor_pts_ms;
-            out_status->confidence = 0.0f;
-            out_status->matched_votes = 0;
+            xrm_engine_get_sync_status(eng, device_time_ms, out_status);
+            if (eng->sync_state == XRM_SYNC_PAUSED) {
+                out_status->confidence = 0.0f;
+                out_status->matched_votes = 0;
+            }
         }
         return false;
     }
 
+    eng->consecutive_silence_ms = 0.0;
+
     // Need at least 2.0 seconds of audio before attempting fingerprint match
     if (eng->mic_buf.size() < 16000 * 2) {
-        eng->sync_state = XRM_SYNC_LOCKING;
+        if (eng->sync_state == XRM_SYNC_UNLOCKED) {
+            eng->sync_state = XRM_SYNC_LOCKING;
+        }
         if (out_status) {
-            out_status->state = eng->sync_state;
-            out_status->estimated_pts_ms = eng->anchor_pts_ms;
-            out_status->confidence = 0.0f;
-            out_status->matched_votes = 0;
+            xrm_engine_get_sync_status(eng, device_time_ms, out_status);
         }
         return false;
     }
@@ -366,22 +450,32 @@ bool xrm_engine_push_mic_pcm(xrm_engine_t* eng, const float* samples_16khz, size
     const auto match = xrm::match_audio_landmarks(eng->pack->audio_fp, query);
 
     if (match.matched) {
+        eng->unmatched_audio_ms = 0.0;
         // offset_ms is movie PTS at the start of mic_buf; advance by mic_buf duration to get PTS at device_time_ms
         const double window_dur_ms = static_cast<double>(eng->mic_buf.size()) * 1000.0 / 16000.0;
         const double measured_pts_ms = match.offset_ms + window_dur_ms;
 
         if (eng->sync_state == XRM_SYNC_LOCKED) {
-            const double predicted_pts_ms = eng->anchor_pts_ms + (device_time_ms - eng->anchor_dev_ms);
+            const double prev_anchor_pts = eng->anchor_pts_ms;
+            const double dt_dev = std::max(1.0, device_time_ms - eng->anchor_dev_ms);
+            const double predicted_pts_ms = prev_anchor_pts + dt_dev * eng->clock_rate;
             const double err_ms = measured_pts_ms - predicted_pts_ms;
             if (std::fabs(err_ms) < 400.0) {
-                // Smooth PLL correction (25% gain absorbs jitter without visible snapping)
+                // Smooth PLL phase correction + gentle clock-rate drift tracking (±2000 ppm cap)
                 eng->anchor_pts_ms = predicted_pts_ms + 0.25 * err_ms;
+                if (dt_dev >= 200.0) {
+                    const double inst_rate = std::clamp((measured_pts_ms - prev_anchor_pts) / dt_dev,
+                                                        0.998, 1.002);
+                    eng->clock_rate = std::clamp(eng->clock_rate * 0.92 + inst_rate * 0.08, 0.998, 1.002);
+                }
             } else {
-                // Seek / chapter skip detected — hard lock immediately
+                // Seek / chapter skip detected — hard lock immediately and reset crystal skew estimate
                 eng->anchor_pts_ms = measured_pts_ms;
+                eng->clock_rate    = 1.0;
             }
         } else {
             eng->anchor_pts_ms = measured_pts_ms;
+            eng->clock_rate    = 1.0;
         }
 
         eng->anchor_dev_ms   = device_time_ms;
@@ -389,15 +483,56 @@ bool xrm_engine_push_mic_pcm(xrm_engine_t* eng, const float* samples_16khz, size
         eng->sync_state      = XRM_SYNC_LOCKED;
         eng->last_confidence = match.confidence;
         eng->last_votes      = match.votes;
+    } else if (eng->sync_state == XRM_SYNC_LOCKED) {
+        eng->unmatched_audio_ms += chunk_dur_ms;
+        if (eng->unmatched_audio_ms > 12000.0) {
+            eng->last_confidence = std::max(0.0f, eng->last_confidence * 0.85f);
+        }
+        if (eng->unmatched_audio_ms > 30000.0) {
+            // TV likely switched channels/content — drop lock cleanly so stale overlays fade out
+            eng->is_playing      = false;
+            eng->sync_state      = XRM_SYNC_UNLOCKED;
+            eng->last_confidence = 0.0f;
+            eng->last_votes      = 0;
+        }
     }
 
     if (out_status) {
-        out_status->state            = eng->sync_state;
-        out_status->estimated_pts_ms = eng->anchor_pts_ms;
-        out_status->confidence       = eng->last_confidence;
-        out_status->matched_votes    = eng->last_votes;
+        xrm_engine_get_sync_status(eng, device_time_ms, out_status);
     }
     return match.matched;
+}
+
+void xrm_engine_get_sync_status(const xrm_engine_t* eng, double device_time_ms,
+                                xrm_sync_status_t* out_status) {
+    if (!out_status) return;
+    std::memset(out_status, 0, sizeof(xrm_sync_status_t));
+    if (!eng) return;
+
+    double pts_ms = eng->anchor_pts_ms;
+    if (eng->is_playing && eng->sync_state == XRM_SYNC_LOCKED) {
+        pts_ms += (device_time_ms - eng->anchor_dev_ms) * eng->clock_rate;
+    }
+    if (pts_ms < 0.0) pts_ms = 0.0;
+
+    out_status->state            = eng->sync_state;
+    out_status->estimated_pts_ms = pts_ms;
+    out_status->confidence       = eng->last_confidence;
+    out_status->matched_votes    = eng->last_votes;
+}
+
+void xrm_engine_reset_sync(xrm_engine_t* eng) {
+    if (!eng) return;
+    eng->sync_state             = XRM_SYNC_UNLOCKED;
+    eng->anchor_pts_ms          = 0.0;
+    eng->anchor_dev_ms          = 0.0;
+    eng->clock_rate             = 1.0;
+    eng->is_playing             = false;
+    eng->last_confidence        = 0.0f;
+    eng->last_votes             = 0;
+    eng->consecutive_silence_ms = 0.0;
+    eng->unmatched_audio_ms     = 0.0;
+    eng->mic_buf.clear();
 }
 
 void xrm_engine_tick(xrm_engine_t* eng, double device_time_ms, xrm_frame_output_t* out_frame) {
@@ -406,7 +541,7 @@ void xrm_engine_tick(xrm_engine_t* eng, double device_time_ms, xrm_frame_output_
 
     double pts_ms = eng->anchor_pts_ms;
     if (eng->is_playing && eng->sync_state == XRM_SYNC_LOCKED) {
-        pts_ms += (device_time_ms - eng->anchor_dev_ms);
+        pts_ms += (device_time_ms - eng->anchor_dev_ms) * eng->clock_rate;
     }
     if (pts_ms < 0.0) pts_ms = 0.0;
 
