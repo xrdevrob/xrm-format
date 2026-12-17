@@ -46,9 +46,35 @@ xrm_event_type_t parse_event_type(const std::string& s) {
     return XRM_EVENT_UNKNOWN;
 }
 
+bool parse_haptics_json(const uint8_t* ptr, size_t size, std::vector<HapticCue>& out_haptics) {
+    JsonValue root;
+    if (!parse_json(reinterpret_cast<const char*>(ptr), size, root)) return false;
+    auto* events = root.get("events");
+    if (!events || events->type != JsonValue::Type::Array) return false;
+    for (const auto& ev : events->arr) {
+        HapticCue cue{};
+        if (auto* v = ev.get("t_ms"))        cue.start_ms    = static_cast<uint32_t>(v->as_number());
+        else if (auto* v = ev.get("start_ms")) cue.start_ms  = static_cast<uint32_t>(v->as_number());
+        if (auto* v = ev.get("duration_ms")) cue.duration_ms = std::max<uint32_t>(20u, static_cast<uint32_t>(v->as_number(150.0)));
+        if (auto* v = ev.get("intensity"))   cue.intensity   = std::clamp(static_cast<float>(v->as_number(0.5)), 0.0f, 1.0f);
+        if (auto* v = ev.get("source"))      cue.source      = v->as_string("auto_bass");
+        out_haptics.push_back(std::move(cue));
+    }
+    std::sort(out_haptics.begin(), out_haptics.end(),
+              [](const HapticCue& a, const HapticCue& b) { return a.start_ms < b.start_ms; });
+    return !out_haptics.empty();
+}
+
 bool parse_chunk_json(const uint8_t* ptr, size_t size, ChunkData& out_chunk) {
     JsonValue root;
     if (!parse_json(reinterpret_cast<const char*>(ptr), size, root)) return false;
+
+    if (auto* pre = root.get("preload_assets"); pre && pre->type == JsonValue::Type::Array) {
+        for (const auto& item : pre->arr) {
+            const std::string uri = item.as_string();
+            if (!uri.empty()) out_chunk.preload_assets.push_back(uri);
+        }
+    }
 
     if (auto* events = root.get("events"); events && events->type == JsonValue::Type::Array) {
         for (const auto& ev_val : events->arr) {
@@ -160,7 +186,23 @@ bool load_pack_internal(xrm_pack_t* pack, xrm_error_t* out_err) {
                 }
             }
         }
+        if (auto* hap = gt->get("haptics")) {
+            if (auto* uri = hap->get("uri")) {
+                const uint8_t* ptr = nullptr;
+                size_t sz = 0;
+                if (pack->archive.get_entry(uri->as_string(), ptr, sz)) {
+                    pack->info.has_haptics = parse_haptics_json(ptr, sz, pack->haptics);
+                }
+            }
+        }
     }
+
+    auto add_preload = [&](const std::string& uri) {
+        if (uri.empty()) return;
+        if (std::find(pack->preload_uris.begin(), pack->preload_uris.end(), uri) == pack->preload_uris.end()) {
+            pack->preload_uris.push_back(uri);
+        }
+    };
 
     if (auto* chunks = manifest.get("chunks"); chunks && chunks->type == JsonValue::Type::Array) {
         for (const auto& c : chunks->arr) {
@@ -175,10 +217,30 @@ bool load_pack_internal(xrm_pack_t* pack, xrm_error_t* out_err) {
                     parse_chunk_json(ptr, sz, cd);
                 }
             }
+            for (const auto& u : cd.preload_assets) add_preload(u);
+            for (const auto& ev : cd.events) {
+                if (!ev.spz_uri.empty()) add_preload(ev.spz_uri);
+                if (ev.type == XRM_EVENT_ENTITY_SPAWN && !ev.asset_id.empty()) {
+                    const std::string cands[3] = {
+                        "assets/openxr/" + ev.asset_id + ".glb",
+                        "props/" + ev.asset_id + ".glb",
+                        ev.asset_id
+                    };
+                    for (const auto& cand : cands) {
+                        uint64_t off = 0;
+                        size_t esz = 0;
+                        if (pack->archive.get_entry_range(cand, off, esz)) {
+                            add_preload(cand);
+                            break;
+                        }
+                    }
+                }
+            }
             pack->chunks.push_back(std::move(cd));
         }
         pack->info.chunk_count = static_cast<uint32_t>(pack->chunks.size());
     }
+    pack->info.preload_asset_count = static_cast<uint32_t>(pack->preload_uris.size());
 
     if (out_err) *out_err = XRM_OK;
     return true;
@@ -350,6 +412,11 @@ xrm_error_t xrm_pack_get_entry_range(const xrm_pack_t* pack, const char* entry_p
         return XRM_ERR_NOT_FOUND;
     }
     return XRM_OK;
+}
+
+const char* xrm_pack_get_preload_uri(const xrm_pack_t* pack, uint32_t index) {
+    if (!pack || index >= pack->preload_uris.size()) return nullptr;
+    return pack->preload_uris[index].c_str();
 }
 
 xrm_engine_t* xrm_engine_create(const xrm_pack_t* pack) {
@@ -551,6 +618,27 @@ void xrm_engine_tick(xrm_engine_t* eng, double device_time_ms, xrm_frame_output_
     // Tier 1: Zero-alloc Ambilight sampling
     if (eng->pack->lighting.valid) {
         out_frame->has_lighting = eng->pack->lighting.sample(pts_ms, out_frame->lighting);
+    }
+
+    // Tier 1: Global tactile haptic cues (tracks/haptics.json)
+    if (!eng->pack->haptics.empty()) {
+        for (size_t i = 0; i < eng->pack->haptics.size(); ++i) {
+            const auto& hc = eng->pack->haptics[i];
+            if (static_cast<double>(hc.start_ms) > pts_ms) break;
+            const uint32_t end_ms = hc.start_ms + hc.duration_ms;
+            if (pts_ms <= static_cast<double>(end_ms) && out_frame->active_event_count < XRM_MAX_ACTIVE_EVENTS) {
+                auto& dst = out_frame->active_events[out_frame->active_event_count++];
+                xrm::copy_str(dst.id, XRM_ID_MAX_LEN, "haptic_" + std::to_string(i));
+                xrm::copy_str(dst.effect_name, XRM_ID_MAX_LEN, hc.source);
+                dst.type       = XRM_EVENT_HAPTIC;
+                dst.anchor     = XRM_ANCHOR_VIEWER_PALM;
+                dst.start_ms   = hc.start_ms;
+                dst.end_ms     = end_ms;
+                dst.progress   = static_cast<float>(std::clamp((pts_ms - hc.start_ms) / std::max(1.0, static_cast<double>(hc.duration_ms)), 0.0, 1.0));
+                dst.intensity  = hc.intensity;
+                dst.passthrough_opacity = 1.0f;
+            }
+        }
     }
 
     // Tier 2 & 3: Active timeline events & room-anchor resolution

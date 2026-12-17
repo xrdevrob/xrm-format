@@ -350,6 +350,19 @@ public final class XrmPack: @unchecked Sendable {
         return out
     }
 
+    /// Asset URIs declared in `preload_assets` (e.g. `.spz` worlds & `.glb`/`.usdz` props) for async preloading.
+    public var preloadAssetURIs: [String] {
+        let count = info.preload_asset_count
+        var out: [String] = []
+        out.reserveCapacity(Int(count))
+        for i in 0..<count {
+            if let cstr = xrm_pack_get_preload_uri(raw, i) {
+                out.append(String(cString: cstr))
+            }
+        }
+        return out
+    }
+
     /// Zero-copy read of an embedded asset inside the `.xrm` archive (e.g., `assets/visionos/hero.usdz`).
     /// For stream-backed packs, fetches the exact entry byte range on demand and caches it for the pack lifetime.
     public func entryData(named path: String) throws -> Data {

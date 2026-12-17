@@ -97,7 +97,9 @@ typedef struct xrm_pack_info_t {
     uint16_t rec_hz_pico;
     bool     has_lighting;
     bool     has_audio_fp;
+    bool     has_haptics;
     uint32_t chunk_count;
+    uint32_t preload_asset_count;
 } xrm_pack_info_t;
 
 typedef struct xrm_lighting_sample_t {
@@ -175,6 +177,9 @@ xrm_error_t xrm_pack_get_entry(const xrm_pack_t* pack, const char* entry_path,
 /* Query the uncompressed byte range [offset, offset+size) of an entry inside the .xrm container */
 xrm_error_t xrm_pack_get_entry_range(const xrm_pack_t* pack, const char* entry_path,
                                      uint64_t* out_offset, size_t* out_size);
+
+/* Query asset URIs declared in chunk preload_assets (e.g. .spz worlds & .glb/.usdz props) for async preloading */
+const char* xrm_pack_get_preload_uri(const xrm_pack_t* pack, uint32_t index);
 
 /* Runtime playback & sync engine */
 xrm_engine_t* xrm_engine_create(const xrm_pack_t* pack);

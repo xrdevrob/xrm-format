@@ -153,10 +153,18 @@ struct TimelineEvent {
     std::vector<Keyframe> keyframes;
 };
 
+struct HapticCue {
+    uint32_t    start_ms = 0;
+    uint32_t    duration_ms = 120;
+    float       intensity = 0.5f;
+    std::string source;
+};
+
 struct ChunkData {
     std::string id;
     uint32_t start_ms = 0;
     uint32_t end_ms = 0;
+    std::vector<std::string> preload_assets;
     std::vector<TimelineEvent> events;
 };
 
@@ -172,5 +180,7 @@ struct xrm_pack_t {
     xrm_pack_info_t info{};
     xrm::LightingTrack lighting;
     xrm::AudioFpIndex audio_fp;
+    std::vector<xrm::HapticCue> haptics;
+    std::vector<std::string> preload_uris;
     std::vector<xrm::ChunkData> chunks;
 };
